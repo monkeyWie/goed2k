@@ -2,6 +2,7 @@ package goed2k
 
 import (
 	"net"
+	"sync"
 	"time"
 
 	"github.com/monkeyWie/goed2k/protocol"
@@ -18,6 +19,7 @@ type kadRPCTransaction struct {
 }
 
 type kadRPCManager struct {
+	mu           sync.Mutex
 	shortTimeout time.Duration
 	timeout      time.Duration
 	transactions []*kadRPCTransaction
@@ -35,6 +37,8 @@ func (m *kadRPCManager) Invoke(tx *kadRPCTransaction) {
 	if m == nil || tx == nil {
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	tx.sentTime = time.Now()
 	m.transactions = append(m.transactions, tx)
 }
@@ -43,6 +47,8 @@ func (m *kadRPCManager) Incoming(addr *net.UDPAddr, opcode byte, target *protoco
 	if m == nil || addr == nil {
 		return nil
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	key := addr.String()
 	for i, tx := range m.transactions {
 		if tx == nil || tx.endpointKey != key || tx.opcode != opcode {
@@ -66,6 +72,8 @@ func (m *kadRPCManager) Tick(now time.Time) (shortTimed []*kadRPCTransaction, ex
 	if m == nil {
 		return nil, nil
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	dst := m.transactions[:0]
 	for _, tx := range m.transactions {
 		if tx == nil {

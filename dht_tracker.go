@@ -287,10 +287,11 @@ func (t *DHTTracker) handleHello(addr *net.UDPAddr, hello kadproto.Hello, reply 
 		node.HelloSent = true
 		t.confirmNodeLocked(node)
 	}
+	selfID := t.selfID
 	t.mu.Unlock()
 	if reply {
 		t.writePacket(addr, kadproto.Hello{
-			ID:      t.selfID,
+			ID:      selfID,
 			TCPPort: uint16(t.ListenPort()),
 			Version: kadproto.KademliaVersion,
 		}, kadproto.HelloResOp)
@@ -299,10 +300,11 @@ func (t *DHTTracker) handleHello(addr *net.UDPAddr, hello kadproto.Hello, reply 
 
 func (t *DHTTracker) handleBootstrapRequest(addr *net.UDPAddr) {
 	t.mu.Lock()
-	contacts := t.closestEntriesLocked(t.selfID, 20)
+	selfID := t.selfID
+	contacts := t.closestEntriesLocked(selfID, 20)
 	t.mu.Unlock()
 	_, _ = t.writePacketWithOpcode(addr, kadproto.BootstrapRes{
-		ID:       t.selfID,
+		ID:       selfID,
 		TCPPort:  uint16(t.ListenPort()),
 		Version:  kadproto.KademliaVersion,
 		Contacts: contacts,
@@ -345,9 +347,10 @@ func (t *DHTTracker) handlePublishSourcesRequest(addr *net.UDPAddr, req kadproto
 		t.addSourceIPLocked(&req.Source, addr)
 	}
 	t.storeSourceLocked(req.FileID.Hash, req.Source)
+	storagePoint := t.storagePoint
 	t.mu.Unlock()
-	if addr != nil && t.storagePoint != nil {
-		_, _ = t.writePacket(t.storagePoint, req)
+	if addr != nil && storagePoint != nil {
+		_, _ = t.writePacket(storagePoint, req)
 	}
 	_, _ = t.writePacket(addr, kadproto.PublishRes{
 		FileID: req.FileID,
@@ -364,9 +367,10 @@ func (t *DHTTracker) handlePublishKeysRequest(addr *net.UDPAddr, req kadproto.Pu
 		}
 		t.storeKeywordLocked(req.KeywordID.Hash, source)
 	}
+	storagePoint := t.storagePoint
 	t.mu.Unlock()
-	if addr != nil && t.storagePoint != nil {
-		_, _ = t.writePacket(t.storagePoint, req)
+	if addr != nil && storagePoint != nil {
+		_, _ = t.writePacket(storagePoint, req)
 	}
 	_, _ = t.writePacket(addr, kadproto.PublishRes{
 		FileID: req.KeywordID,
@@ -383,9 +387,10 @@ func (t *DHTTracker) handlePublishNotesRequest(addr *net.UDPAddr, req kadproto.P
 		}
 		t.storeNotesLocked(req.FileID.Hash, note)
 	}
+	storagePoint := t.storagePoint
 	t.mu.Unlock()
-	if addr != nil && t.storagePoint != nil {
-		_, _ = t.writePacket(t.storagePoint, req)
+	if addr != nil && storagePoint != nil {
+		_, _ = t.writePacket(storagePoint, req)
 	}
 	_, _ = t.writePacket(addr, kadproto.PublishNotesRes{
 		PublishRes: kadproto.PublishRes{
@@ -446,7 +451,7 @@ func (t *DHTTracker) maybeSendHelloLocked(node *KadRoutingNode) {
 	node.HelloSent = true
 	t.writePacketLocked(node.Addr, kadproto.Hello{
 		ID:      t.selfID,
-		TCPPort: uint16(t.ListenPort()),
+		TCPPort: uint16(t.listenPort),
 		Version: kadproto.KademliaVersion,
 	}, kadproto.HelloReqOp)
 	t.rpc.Invoke(&kadRPCTransaction{endpointKey: node.Addr.String(), opcode: kadproto.HelloResOp})
@@ -464,6 +469,25 @@ func (t *DHTTracker) knownNodesLocked(requireID bool) []*KadRoutingNode {
 		nodes = append(nodes, node)
 	}
 	return nodes
+}
+
+func (t *DHTTracker) knownNodeAddrs(requireID bool) []*net.UDPAddr {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	seeds := t.knownNodesLocked(requireID)
+	addrs := make([]*net.UDPAddr, 0, len(seeds))
+	for _, node := range seeds {
+		if node != nil && node.Addr != nil {
+			addrs = append(addrs, node.Addr)
+		}
+	}
+	return addrs
+}
+
+func (t *DHTTracker) currentSelfID() kadproto.ID {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.selfID
 }
 
 func (t *DHTTracker) PublishSource(hash protocol.Hash, endpoint protocol.Endpoint, size int64) bool {
@@ -606,8 +630,8 @@ func (t *DHTTracker) Status() DHTStatus {
 		ListenPort:       t.listenPort,
 	}
 	if t.node != nil {
-		status.RunningTraversals = len(t.node.running)
-		status.InitialBootstrap = t.node.initialBootstrapRequired
+		status.RunningTraversals = t.node.runningCount()
+		status.InitialBootstrap = t.node.initialBootstrap()
 	}
 	status.Bootstrapped = live > 0
 	if t.storagePoint != nil {
@@ -712,7 +736,7 @@ func (t *DHTTracker) ApplyState(state *ClientDHTState) error {
 	}
 	if t.node != nil {
 		live, _ := t.table.Size()
-		t.node.initialBootstrapRequired = live == 0
+		t.node.setInitialBootstrapRequired(live == 0)
 	}
 	return nil
 }
@@ -955,15 +979,16 @@ func (t *DHTTracker) sendSearchResults(addr *net.UDPAddr, target kadproto.ID, re
 	if addr == nil || len(results) == 0 {
 		return
 	}
+	selfID := t.currentSelfID()
 	const maxEntriesPerPacket = 50
 	const outputLimit = 8128
-	packet := kadproto.SearchRes{Source: t.selfID, Target: target, Results: make([]kadproto.SearchEntry, 0, maxEntriesPerPacket)}
+	packet := kadproto.SearchRes{Source: selfID, Target: target, Results: make([]kadproto.SearchEntry, 0, maxEntriesPerPacket)}
 	bytesAllocated := 0
 	for _, entry := range results {
 		entrySize := kadSearchEntrySize(entry)
 		if len(packet.Results) >= maxEntriesPerPacket || bytesAllocated+entrySize+32 > outputLimit {
 			_, _ = t.writePacket(addr, packet)
-			packet = kadproto.SearchRes{Source: t.selfID, Target: target, Results: make([]kadproto.SearchEntry, 0, maxEntriesPerPacket)}
+			packet = kadproto.SearchRes{Source: selfID, Target: target, Results: make([]kadproto.SearchEntry, 0, maxEntriesPerPacket)}
 			bytesAllocated = 0
 		}
 		packet.Results = append(packet.Results, entry)

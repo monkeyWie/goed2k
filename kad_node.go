@@ -2,6 +2,7 @@ package goed2k
 
 import (
 	"net"
+	"sync"
 	"time"
 
 	"github.com/monkeyWie/goed2k/protocol"
@@ -10,6 +11,7 @@ import (
 
 type kadNodeImpl struct {
 	tracker                  *DHTTracker
+	mu                       sync.Mutex
 	running                  map[string]*kadTraversal
 	initialBootstrapRequired bool
 }
@@ -37,6 +39,8 @@ func (n *kadNodeImpl) storagePoint() *net.UDPAddr {
 	if n == nil || n.tracker == nil {
 		return nil
 	}
+	n.tracker.mu.Lock()
+	defer n.tracker.mu.Unlock()
 	return n.tracker.storagePoint
 }
 
@@ -45,6 +49,8 @@ func (n *kadNodeImpl) addTraversal(t *kadTraversal) bool {
 		return false
 	}
 	key := t.key()
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	if _, exists := n.running[key]; exists {
 		return false
 	}
@@ -56,11 +62,46 @@ func (n *kadNodeImpl) removeTraversal(t *kadTraversal) {
 	if n == nil || t == nil {
 		return
 	}
-	delete(n.running, t.key())
+	key := t.key()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	delete(n.running, key)
+}
+
+func (n *kadNodeImpl) runningCount() int {
+	if n == nil {
+		return 0
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.running)
+}
+
+func (n *kadNodeImpl) initialBootstrap() bool {
+	if n == nil {
+		return false
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.initialBootstrapRequired
+}
+
+func (n *kadNodeImpl) setInitialBootstrapRequired(required bool) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.initialBootstrapRequired = required
 }
 
 func (n *kadNodeImpl) addRouterNode(addr *net.UDPAddr) {
-	if n == nil || n.tracker == nil || n.tracker.table == nil {
+	if n == nil || n.tracker == nil || addr == nil {
+		return
+	}
+	n.tracker.mu.Lock()
+	defer n.tracker.mu.Unlock()
+	if n.tracker.table == nil {
 		return
 	}
 	n.tracker.table.AddRouterNode(addr)
@@ -70,6 +111,8 @@ func (n *kadNodeImpl) addNode(addr *net.UDPAddr, id kadproto.ID, portTCP uint16,
 	if n == nil || n.tracker == nil || addr == nil {
 		return
 	}
+	n.tracker.mu.Lock()
+	defer n.tracker.mu.Unlock()
 	node := n.tracker.addOrUpdateNodeLocked(id, addr, portTCP, version, false)
 	if node == nil {
 		return
@@ -78,14 +121,21 @@ func (n *kadNodeImpl) addNode(addr *net.UDPAddr, id kadproto.ID, portTCP uint16,
 }
 
 func (n *kadNodeImpl) bootstrap(addrs []*net.UDPAddr) bool {
-	if n == nil {
+	if n == nil || n.tracker == nil {
 		return false
 	}
-	t := newKadTraversal(n, n.tracker.selfID, kadTraversalBootstrap, 0, nil)
+	n.tracker.mu.Lock()
+	selfID := n.tracker.selfID
+	var routerNodes []*net.UDPAddr
+	if n.tracker.table != nil {
+		routerNodes = n.tracker.table.RouterNodes()
+	}
+	n.tracker.mu.Unlock()
+	t := newKadTraversal(n, selfID, kadTraversalBootstrap, 0, nil)
 	for _, addr := range addrs {
 		t.addEntry(kadproto.ID{}, addr, kadObserverFlagInitial, 0, 0)
 	}
-	for _, addr := range n.tracker.table.RouterNodes() {
+	for _, addr := range routerNodes {
 		t.addEntry(kadproto.ID{}, addr, kadObserverFlagInitial, 0, 0)
 	}
 	return t.start()
@@ -95,10 +145,13 @@ func (n *kadNodeImpl) searchSources(hash protocol.Hash, size int64, cb func([]ka
 	if n == nil || n.tracker == nil || size <= 0 || cb == nil {
 		return false
 	}
-	t := newKadTraversal(n, kadproto.NewID(hash), kadTraversalFindSources, size, cb)
-	for _, node := range n.tracker.closestNodesLocked(kadproto.NewID(hash), 50, true) {
+	target := kadproto.NewID(hash)
+	t := newKadTraversal(n, target, kadTraversalFindSources, size, cb)
+	n.tracker.mu.Lock()
+	for _, node := range n.tracker.closestNodesLocked(target, 50, true) {
 		t.addNode(node.Addr, node.ID, node.TCPPort, node.Version)
 	}
+	n.tracker.mu.Unlock()
 	return t.start()
 }
 
@@ -106,26 +159,34 @@ func (n *kadNodeImpl) searchKeywords(hash protocol.Hash, cb func([]kadproto.Sear
 	if n == nil || n.tracker == nil || cb == nil {
 		return false
 	}
-	t := newKadTraversal(n, kadproto.NewID(hash), kadTraversalFindKeywords, 0, cb)
-	for _, node := range n.tracker.closestNodesLocked(kadproto.NewID(hash), 50, true) {
+	target := kadproto.NewID(hash)
+	t := newKadTraversal(n, target, kadTraversalFindKeywords, 0, cb)
+	n.tracker.mu.Lock()
+	for _, node := range n.tracker.closestNodesLocked(target, 50, true) {
 		t.addNode(node.Addr, node.ID, node.TCPPort, node.Version)
 	}
+	n.tracker.mu.Unlock()
 	return t.start()
 }
 
 func (n *kadNodeImpl) refresh(target kadproto.ID) bool {
 	t := newKadTraversal(n, target, kadTraversalRefresh, 0, nil)
+	n.tracker.mu.Lock()
 	for _, node := range n.tracker.closestNodesLocked(target, 50, true) {
 		t.addNode(node.Addr, node.ID, node.TCPPort, node.Version)
 	}
+	n.tracker.mu.Unlock()
 	return t.start()
 }
 
 func (n *kadNodeImpl) firewalled() bool {
-	t := newKadTraversal(n, n.tracker.selfID, kadTraversalFirewalled, 0, nil)
-	for _, node := range n.tracker.closestNodesLocked(n.tracker.selfID, 50, true) {
+	selfID := n.tracker.currentSelfID()
+	t := newKadTraversal(n, selfID, kadTraversalFirewalled, 0, nil)
+	n.tracker.mu.Lock()
+	for _, node := range n.tracker.closestNodesLocked(selfID, 50, true) {
 		t.addNode(node.Addr, node.ID, node.TCPPort, node.Version)
 	}
+	n.tracker.mu.Unlock()
 	return t.start()
 }
 
@@ -166,43 +227,58 @@ func (n *kadNodeImpl) tick() {
 			tx.observer.timeout()
 			continue
 		}
+		n.tracker.mu.Lock()
 		node := n.tracker.nodes[tx.endpointKey]
 		if node != nil {
 			node.FailCount++
 			n.tracker.table.NodeFailed(node)
 		}
+		n.tracker.mu.Unlock()
 	}
 
+	n.tracker.mu.Lock()
 	live, replacements := n.tracker.table.Size()
-	if len(n.running) == 0 && n.initialBootstrapRequired && live > 0 && replacements < 10 {
-		n.initialBootstrapRequired = false
-		seeds := n.tracker.knownNodesLocked(false)
-		addrs := make([]*net.UDPAddr, 0, len(seeds))
-		for _, node := range seeds {
-			if node != nil && node.Addr != nil {
-				addrs = append(addrs, node.Addr)
-			}
-		}
-		n.bootstrap(addrs)
+	n.tracker.mu.Unlock()
+	if n.runningCount() == 0 && n.initialBootstrap() && live > 0 && replacements < 10 {
+		n.setInitialBootstrapRequired(false)
+		n.bootstrap(n.tracker.knownNodeAddrs(false))
 	}
-	if target := n.tracker.table.NeedRefresh(now); target != nil {
+	var refreshTarget *kadproto.ID
+	n.tracker.mu.Lock()
+	refreshTarget = n.tracker.table.NeedRefresh(now)
+	if refreshTarget != nil {
 		n.tracker.lastRefresh = now
-		n.refresh(*target)
 	}
-	if live >= 5 && (n.tracker.lastFirewalledCheck.IsZero() || now.Sub(n.tracker.lastFirewalledCheck) >= time.Hour) {
+	n.tracker.mu.Unlock()
+	if refreshTarget != nil {
+		n.refresh(*refreshTarget)
+	}
+
+	n.tracker.mu.Lock()
+	needFirewalledCheck := live >= 5 && (n.tracker.lastFirewalledCheck.IsZero() || now.Sub(n.tracker.lastFirewalledCheck) >= time.Hour)
+	if needFirewalledCheck {
 		n.tracker.lastFirewalledCheck = now
+	}
+	n.tracker.mu.Unlock()
+	if needFirewalledCheck {
 		n.firewalled()
 	}
+
+	var bootstrapAddrs []*net.UDPAddr
+	n.tracker.mu.Lock()
 	if live == 0 && len(n.tracker.nodes) > 0 && n.tracker.table.NeedBootstrap(now) {
 		n.tracker.lastBootstrap = now
 		seeds := n.tracker.knownNodesLocked(false)
-		addrs := make([]*net.UDPAddr, 0, len(seeds))
+		bootstrapAddrs = make([]*net.UDPAddr, 0, len(seeds))
 		for _, node := range seeds {
 			if node != nil && node.Addr != nil {
-				addrs = append(addrs, node.Addr)
+				bootstrapAddrs = append(bootstrapAddrs, node.Addr)
 			}
 		}
-		n.bootstrap(addrs)
+	}
+	n.tracker.mu.Unlock()
+	if bootstrapAddrs != nil {
+		n.bootstrap(bootstrapAddrs)
 	}
 }
 
@@ -330,7 +406,7 @@ func (n *kadNodeImpl) processLegacyFirewalledReq(addr *net.UDPAddr, req kadproto
 	}
 	n.tracker.handleFirewalledRequest(addr, kadproto.FirewalledReq{
 		TCPPort: req.TCPPort,
-		ID:      n.tracker.selfID,
+		ID:      n.tracker.currentSelfID(),
 	})
 }
 

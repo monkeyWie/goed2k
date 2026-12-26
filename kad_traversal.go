@@ -115,8 +115,12 @@ func newKadTraversal(node *kadNodeImpl, target kadproto.ID, kind kadTraversalKin
 		accum:       make([]kadproto.SearchEntry, 0, 16),
 		externalIPs: make([]uint32, 0, 2),
 	}
-	if node != nil && node.tracker != nil && node.tracker.table != nil {
-		traversal.numTargetNodes = node.tracker.table.bucketSize * 2
+	if node != nil && node.tracker != nil {
+		node.tracker.mu.Lock()
+		if node.tracker.table != nil {
+			traversal.numTargetNodes = node.tracker.table.bucketSize * 2
+		}
+		node.tracker.mu.Unlock()
 	}
 	if traversal.numTargetNodes <= 0 {
 		traversal.numTargetNodes = 20
@@ -145,9 +149,11 @@ func (t *kadTraversal) start() bool {
 	if t.kind == kadTraversalSearchSources || t.kind == kadTraversalSearchKeyword {
 		t.numTargetNodes = len(t.results)
 	}
+	t.node.tracker.mu.Lock()
 	if t.node.tracker.table != nil {
 		t.node.tracker.table.TouchBucket(t.target)
 	}
+	t.node.tracker.mu.Unlock()
 	if len(t.results) == 0 {
 		t.addRouterEntries()
 	}
@@ -159,10 +165,16 @@ func (t *kadTraversal) start() bool {
 }
 
 func (t *kadTraversal) addRouterEntries() {
-	if t == nil || t.node == nil || t.node.tracker == nil || t.node.tracker.table == nil {
+	if t == nil || t.node == nil || t.node.tracker == nil {
 		return
 	}
-	for _, addr := range t.node.tracker.table.RouterNodes() {
+	t.node.tracker.mu.Lock()
+	var routerNodes []*net.UDPAddr
+	if t.node.tracker.table != nil {
+		routerNodes = t.node.tracker.table.RouterNodes()
+	}
+	t.node.tracker.mu.Unlock()
+	for _, addr := range routerNodes {
 		t.addEntry(kadproto.ID{}, addr, kadObserverFlagInitial, 0, 0)
 	}
 }
@@ -315,10 +327,12 @@ func (t *kadTraversal) writeFailedObserver(o *kadObserver) {
 	if o.flags&kadObserverFlagNoID != 0 {
 		return
 	}
+	t.node.tracker.mu.Lock()
 	node := t.node.tracker.nodes[o.endpoint.String()]
 	if node != nil {
 		t.node.tracker.table.NodeFailed(node)
 	}
+	t.node.tracker.mu.Unlock()
 }
 
 func (t *kadTraversal) finished(o *kadObserver) {
@@ -353,10 +367,12 @@ func (t *kadTraversal) traverse(endpoint *net.UDPAddr, id kadproto.ID, portTCP u
 	if t == nil || t.node == nil || t.node.tracker == nil {
 		return
 	}
+	t.node.tracker.mu.Lock()
 	node := t.node.tracker.addOrUpdateNodeLocked(id, endpoint, portTCP, version, false)
 	if node != nil && node.KnownID() {
 		t.node.tracker.table.HeardAbout(node)
 	}
+	t.node.tracker.mu.Unlock()
 	t.addEntry(id, endpoint, 0, portTCP, version)
 }
 
